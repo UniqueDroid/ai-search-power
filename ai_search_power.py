@@ -2,7 +2,7 @@
 title: ai-search-power
 author: JanGadget
 description: Web search via HTML endpoints (DuckDuckGo, Mojeek, Brave, optional self-hosted SearXNG), page fetching, text extraction and in-page search - no search API key required.
-version: 1.0.0
+version: 1.1.0
 license: MIT
 requirements: requests, beautifulsoup4
 """
@@ -16,7 +16,7 @@ requirements: requests, beautifulsoup4
 #                   python ai_search_power.py read "esp32 deep sleep" --pages 3
 #   3. Python:      from ai_search_power import TOOL_SCHEMAS, dispatch
 #                   (OpenAI-compatible function schemas + dispatcher)
-#   4. MCP server:  pip install mcp && python ai_search_power.py mcp
+#   4. MCP server:  pip install mcp && python ai_search_power.py mcp [--http]
 # ---------------------------------------------------------------------------
 
 import asyncio
@@ -216,6 +216,19 @@ class WebClient:
 
     # ---- Search engines ----------------------------------------------------
 
+    def _locale(self, region: str):
+        """Map a region code like 'de-de', 'fr-fr', 'us-en' (country-language)
+        to (ddg_region, language, country, headers). Empty = client default."""
+        region = (region or self.region or "wt-wt").strip().lower().replace("_", "-")
+        m = re.fullmatch(r"([a-z]{2})-([a-z]{2,3})", region)
+        if not m or region == "wt-wt":
+            return "wt-wt", "", "", {}
+        cc, ll = m.group(1), m.group(2)
+        # DuckDuckGo uses a few non-ISO language codes in its region names
+        ll = {"jp": "ja", "kr": "ko", "tzh": "zh"}.get(ll, ll)
+        accept = f"{ll}-{cc.upper()},{ll};q=0.9,en;q=0.5"
+        return region, ll, cc, {"Accept-Language": accept}
+
     @staticmethod
     def _ddg_unwrap(href: str) -> str:
         if href.startswith("//"):
@@ -225,12 +238,13 @@ class WebClient:
             return parse_qs(p.query).get("uddg", [href])[0]
         return href
 
-    def _ddg_html(self, q: str, time_range: str) -> List[dict]:
-        data = {"q": q, "kl": self.region}
+    def _ddg_html(self, q: str, time_range: str, region: str = "") -> List[dict]:
+        kl, _ll, _cc, hdr = self._locale(region)
+        data = {"q": q, "kl": kl}
         if time_range:
             data["df"] = time_range
         r, body, _ = self._request("POST", "https://html.duckduckgo.com/html/", data=data,
-                                   headers={"Referer": "https://html.duckduckgo.com/"}, check=False)
+                                   headers={"Referer": "https://html.duckduckgo.com/", **hdr}, check=False)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
         out = []
@@ -248,12 +262,13 @@ class WebClient:
                         "snippet": sn.get_text(" ", strip=True) if sn else ""})
         return out
 
-    def _ddg_lite(self, q: str, time_range: str) -> List[dict]:
-        data = {"q": q, "kl": self.region}
+    def _ddg_lite(self, q: str, time_range: str, region: str = "") -> List[dict]:
+        kl, _ll, _cc, hdr = self._locale(region)
+        data = {"q": q, "kl": kl}
         if time_range:
             data["df"] = time_range
         r, body, _ = self._request("POST", "https://lite.duckduckgo.com/lite/", data=data,
-                                   headers={"Referer": "https://lite.duckduckgo.com/"}, check=False)
+                                   headers={"Referer": "https://lite.duckduckgo.com/", **hdr}, check=False)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
         out = []
@@ -270,9 +285,13 @@ class WebClient:
             out.append({"title": a.get_text(" ", strip=True), "url": url, "snippet": snippet})
         return out
 
-    def _mojeek(self, q: str, time_range: str) -> List[dict]:
+    def _mojeek(self, q: str, time_range: str, region: str = "") -> List[dict]:
+        _kl, ll, cc, hdr = self._locale(region)
+        params = {"q": q}
+        if ll:
+            params.update({"lb": ll, "arc": cc})
         r, body, _ = self._request("GET", "https://www.mojeek.com/search",
-                                   params={"q": q}, check=False)
+                                   params=params, headers=hdr, check=False)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
         out = []
@@ -285,12 +304,13 @@ class WebClient:
                         "snippet": sn.get_text(" ", strip=True) if sn else ""})
         return out
 
-    def _brave(self, q: str, time_range: str) -> List[dict]:
+    def _brave(self, q: str, time_range: str, region: str = "") -> List[dict]:
         params = {"q": q, "source": "web"}
         if time_range:
             params["tf"] = {"d": "pd", "w": "pw", "m": "pm", "y": "py"}.get(time_range, "")
+        hdr = self._locale(region)[3]
         r, body, _ = self._request("GET", "https://search.brave.com/search",
-                                   params=params, check=False)
+                                   params=params, headers=hdr, check=False)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code}")
         out = []
@@ -304,19 +324,24 @@ class WebClient:
                         "snippet": d.get_text(" ", strip=True) if d else ""})
         return out
 
-    def _searxng(self, q: str, time_range: str) -> List[dict]:
+    def _searxng(self, q: str, time_range: str, region: str = "") -> List[dict]:
         params = {"q": q, "format": "json"}
         if time_range:
             params["time_range"] = {"d": "day", "w": "week", "m": "month", "y": "year"}.get(time_range, "")
-        r, body, _ = self._request("GET", self.searxng_url + "/search", params=params, check=False)
+        _kl, ll, cc, hdr = self._locale(region)
+        if ll:
+            params["language"] = f"{ll}-{cc.upper()}"
+        r, body, _ = self._request("GET", self.searxng_url + "/search", params=params,
+                                   headers=hdr, check=False)
         if r.status_code != 200:
             raise RuntimeError(f"HTTP {r.status_code} (is 'json' enabled under search.formats?)")
         return [{"title": x.get("title", ""), "url": x.get("url", ""),
                  "snippet": x.get("content", "") or ""}
                 for x in json.loads(body).get("results", []) if x.get("url")]
 
-    def search(self, query: str, max_results: int = 8, time_range: str = ""):
-        """Returns (results, engine, errors). Tries the engines in order."""
+    def search(self, query: str, max_results: int = 8, time_range: str = "", region: str = ""):
+        """Returns (results, engine, errors). Tries the engines in order.
+        The query may be in any language; 'region' (e.g. 'de-de') localises results."""
         time_range = (time_range or "").lower()[:1]
         if time_range not in ("d", "w", "m", "y"):
             time_range = ""
@@ -328,7 +353,7 @@ class WebClient:
                 errors.append(f"{name}: unknown engine")
                 continue
             try:
-                raw = fn(query, time_range)
+                raw = fn(query, time_range, region)
             except Exception as e:  # try the next engine
                 errors.append(f"{name}: {e}")
                 continue
@@ -468,8 +493,10 @@ def format_matches(page: dict, pattern: str, matches: List[dict], total: int, mo
 
 
 def search_and_read_text(client: WebClient, query: str, pages: int = 3,
-                         max_chars_per_page: int = 4000, time_range: str = "") -> str:
-    results, engine, errors = client.search(query, max_results=max(pages + 3, 6), time_range=time_range)
+                         max_chars_per_page: int = 4000, time_range: str = "",
+                         region: str = "") -> str:
+    results, engine, errors = client.search(query, max_results=max(pages + 3, 6),
+                                            time_range=time_range, region=region)
     if not results:
         return format_results(query, results, engine, errors)
     top = results[:max(1, min(pages, 6))]
@@ -510,8 +537,8 @@ class Tools:
     class Valves(BaseModel):
         engines: str = Field(DEFAULT_ENGINES, description="Search engine order (ddg_html, ddg_lite, mojeek, brave). The next one is tried when one blocks.")
         searxng_url: str = Field("", description="Optional: base URL of your own SearXNG instance (JSON format must be enabled). Used first when set.")
-        region: str = Field("wt-wt", description="DuckDuckGo region, e.g. us-en, de-de, wt-wt (worldwide).")
-        accept_language: str = Field("en-US,en;q=0.9", description="Accept-Language header.")
+        region: str = Field("wt-wt", description="Default search region as country-language code, e.g. us-en, de-de, fr-fr. wt-wt = worldwide. The model can override it per search.")
+        accept_language: str = Field("en-US,en;q=0.9", description="Accept-Language header used when no region is set, and for fetching pages.")
         max_results: int = Field(8, description="Default number of search results.")
         max_page_chars: int = Field(8000, description="Maximum characters per fetch_page response (saves context).")
         timeout: int = Field(15, description="HTTP timeout in seconds.")
@@ -538,17 +565,18 @@ class Tools:
         return self._client
 
     async def web_search(self, query: str, max_results: int = 0, time_range: str = "",
-                         __event_emitter__=None) -> str:
+                         region: str = "", __event_emitter__=None) -> str:
         """
-        Search the web and get a list of results (title, URL, snippet). Use this first to find sources, then read them with fetch_page.
-        :param query: The search query. Keep it short and keyword-like.
+        Search the web and get a list of results (title, URL, snippet). Use this first to find sources, then read them with fetch_page. The query can be written in any language.
+        :param query: The search query, in any language. Keep it short and keyword-like.
         :param max_results: How many results to return (0 = default).
         :param time_range: Optional recency filter: "d" (day), "w" (week), "m" (month), "y" (year), or "" for any time.
+        :param region: Optional country-language code to localise results, e.g. "de-de", "fr-fr", "es-es", "jp-jp", "us-en". Leave "" for the default (worldwide).
         """
         await _status(__event_emitter__, f"Searching: {query}")
         try:
             res, engine, errs = await asyncio.to_thread(
-                self._c().search, query, max_results or self.valves.max_results, time_range)
+                self._c().search, query, max_results or self.valves.max_results, time_range, region)
             out = format_results(query, res, engine, errs)
             await _status(__event_emitter__, f"{len(res)} results" + (f" ({engine})" if engine else ""), True)
         except Exception as e:
@@ -595,17 +623,18 @@ class Tools:
         return out
 
     async def search_and_read(self, query: str, pages: int = 3, time_range: str = "",
-                              __event_emitter__=None) -> str:
+                              region: str = "", __event_emitter__=None) -> str:
         """
         One-step research: search the web and immediately read the beginning of the top result pages. Use this for quick factual questions; use web_search + fetch_page for deeper research.
-        :param query: The search query.
+        :param query: The search query, in any language.
         :param pages: How many of the top results to read (1-6).
         :param time_range: Optional recency filter: "d", "w", "m", "y" or "".
+        :param region: Optional country-language code to localise results, e.g. "de-de", "fr-fr", "us-en". Leave "" for the default.
         """
         await _status(__event_emitter__, f"Searching and reading: {query}")
         try:
             out = await asyncio.to_thread(search_and_read_text, self._c(), query, pages,
-                                          max(1500, self.valves.max_page_chars // 2), time_range)
+                                          max(1500, self.valves.max_page_chars // 2), time_range, region)
             await _status(__event_emitter__, "Research complete", True)
         except Exception as e:
             out = f"Search failed: {e}"
@@ -620,11 +649,12 @@ class Tools:
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "web_search",
-        "description": "Search the web. Returns title, URL and snippet per result.",
+        "description": "Search the web. The query can be in any language. Returns title, URL and snippet per result.",
         "parameters": {"type": "object", "required": ["query"], "properties": {
             "query": {"type": "string"},
             "max_results": {"type": "integer", "default": 8},
-            "time_range": {"type": "string", "enum": ["", "d", "w", "m", "y"]}}}}},
+            "time_range": {"type": "string", "enum": ["", "d", "w", "m", "y"]},
+            "region": {"type": "string", "description": "Optional country-language code to localise results, e.g. de-de, fr-fr, us-en. Empty = worldwide."}}}}},
     {"type": "function", "function": {
         "name": "fetch_page",
         "description": "Download a URL and return its readable text in chunks.",
@@ -643,7 +673,8 @@ TOOL_SCHEMAS = [
         "parameters": {"type": "object", "required": ["query"], "properties": {
             "query": {"type": "string"},
             "pages": {"type": "integer", "default": 3},
-            "time_range": {"type": "string", "enum": ["", "d", "w", "m", "y"]}}}}},
+            "time_range": {"type": "string", "enum": ["", "d", "w", "m", "y"]},
+            "region": {"type": "string", "description": "Optional country-language code to localise results, e.g. de-de, fr-fr, us-en. Empty = worldwide."}}}}},
 ]
 
 _default_client: Optional[WebClient] = None
@@ -659,7 +690,7 @@ def dispatch(name: str, args: Dict[str, Any], client: Optional[WebClient] = None
     try:
         if name == "web_search":
             res, eng, errs = c.search(args["query"], int(args.get("max_results") or 8),
-                                      args.get("time_range") or "")
+                                      args.get("time_range") or "", args.get("region") or "")
             return format_results(args["query"], res, eng, errs)
         if name == "fetch_page":
             return format_page(c.fetch(args["url"]), int(args.get("start") or 0),
@@ -669,23 +700,28 @@ def dispatch(name: str, args: Dict[str, Any], client: Optional[WebClient] = None
             return format_matches(page, args["pattern"], m, total, mode)
         if name == "search_and_read":
             return search_and_read_text(c, args["query"], int(args.get("pages") or 3),
-                                        max_page_chars // 2, args.get("time_range") or "")
+                                        max_page_chars // 2, args.get("time_range") or "",
+                                        args.get("region") or "")
         return f"Unknown tool: {name}"
     except Exception as e:
         return f"{name} failed: {e}"
 
 
-def _run_mcp(client: WebClient) -> None:
+def _run_mcp(client: WebClient, http: bool = False, host: str = "127.0.0.1", port: int = 8000) -> None:
+    v2 = True
     try:  # mcp >= 2
         from mcp.server.mcpserver import MCPServer as FastMCP
     except ImportError:  # mcp 1.x
         from mcp.server.fastmcp import FastMCP
+        v2 = False
     mcp = FastMCP("ai-search-power")
 
     @mcp.tool()
-    def web_search(query: str, max_results: int = 8, time_range: str = "") -> str:
-        """Search the web. Returns title, URL and snippet per result. time_range: d/w/m/y or empty."""
-        return dispatch("web_search", {"query": query, "max_results": max_results, "time_range": time_range}, client)
+    def web_search(query: str, max_results: int = 8, time_range: str = "", region: str = "") -> str:
+        """Search the web (query in any language). Returns title, URL and snippet per result.
+        time_range: d/w/m/y or empty. region: country-language code like de-de, fr-fr, us-en, or empty."""
+        return dispatch("web_search", {"query": query, "max_results": max_results,
+                                       "time_range": time_range, "region": region}, client)
 
     @mcp.tool()
     def fetch_page(url: str, start: int = 0, include_links: bool = False) -> str:
@@ -698,11 +734,18 @@ def _run_mcp(client: WebClient) -> None:
         return dispatch("find_in_page", {"url": url, "pattern": pattern}, client)
 
     @mcp.tool()
-    def search_and_read(query: str, pages: int = 3, time_range: str = "") -> str:
-        """Search the web and read the top result pages in one step."""
-        return dispatch("search_and_read", {"query": query, "pages": pages, "time_range": time_range}, client)
+    def search_and_read(query: str, pages: int = 3, time_range: str = "", region: str = "") -> str:
+        """Search the web (query in any language) and read the top result pages in one step."""
+        return dispatch("search_and_read", {"query": query, "pages": pages,
+                                            "time_range": time_range, "region": region}, client)
 
-    mcp.run()
+    if not http:
+        mcp.run()  # stdio
+    elif v2:
+        mcp.run("streamable-http", host=host, port=port)
+    else:
+        mcp.settings.host, mcp.settings.port = host, port
+        mcp.run(transport="streamable-http")
 
 
 def _main(argv: List[str]) -> int:
@@ -711,26 +754,30 @@ def _main(argv: List[str]) -> int:
     ap.add_argument("--allow-private", action="store_true", help="allow internal/private addresses")
     ap.add_argument("--searxng", default="", help="base URL of a SearXNG instance")
     ap.add_argument("--engines", default=DEFAULT_ENGINES)
+    ap.add_argument("--region", default="", help="country-language code, e.g. de-de, fr-fr, us-en")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("search"); s.add_argument("query"); s.add_argument("-n", type=int, default=8); s.add_argument("--time", default="")
     f = sub.add_parser("fetch"); f.add_argument("url"); f.add_argument("--start", type=int, default=0); f.add_argument("--links", action="store_true"); f.add_argument("--max-chars", type=int, default=8000)
     g = sub.add_parser("find"); g.add_argument("url"); g.add_argument("pattern")
     r = sub.add_parser("read"); r.add_argument("query"); r.add_argument("--pages", type=int, default=3)
-    sub.add_parser("mcp"); sub.add_parser("schema")
+    m = sub.add_parser("mcp", help="run as MCP server (stdio by default)")
+    m.add_argument("--http", action="store_true", help="serve Streamable HTTP at /mcp instead of stdio")
+    m.add_argument("--host", default="127.0.0.1"); m.add_argument("--port", type=int, default=8000)
+    sub.add_parser("schema")
     a = ap.parse_args(argv)
     client = WebClient(allow_private=a.allow_private, searxng_url=a.searxng, engines=a.engines)
     if a.cmd == "mcp":
-        _run_mcp(client)
+        _run_mcp(client, a.http, a.host, a.port)
     elif a.cmd == "schema":
         print(json.dumps(TOOL_SCHEMAS, indent=2))
     elif a.cmd == "search":
-        print(dispatch("web_search", {"query": a.query, "max_results": a.n, "time_range": a.time}, client))
+        print(dispatch("web_search", {"query": a.query, "max_results": a.n, "time_range": a.time, "region": a.region}, client))
     elif a.cmd == "fetch":
         print(dispatch("fetch_page", {"url": a.url, "start": a.start, "include_links": a.links}, client, a.max_chars))
     elif a.cmd == "find":
         print(dispatch("find_in_page", {"url": a.url, "pattern": a.pattern}, client))
     elif a.cmd == "read":
-        print(dispatch("search_and_read", {"query": a.query, "pages": a.pages}, client))
+        print(dispatch("search_and_read", {"query": a.query, "pages": a.pages, "region": a.region}, client))
     return 0
 
 
